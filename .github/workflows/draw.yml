@@ -1,0 +1,36 @@
+name: Draw
+
+on:
+  schedule:
+    - cron: "17 */3 * * *"
+  workflow_dispatch:
+  push:
+    branches: [main]
+
+permissions:
+  contents: write
+
+concurrency: draw
+
+jobs:
+  draw:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.15"
+      - run: pip install numpy==2.6.0 scipy==1.18.1 pillow==13.0.0
+      - name: Run the simulation
+        run: python .github/draw.py --seed "$GITHUB_RUN_ID" --out pictures
+      # One commit that is replaced every time, so old pictures don't pile up in the repository.
+      - name: Replace the pictures branch
+        env:
+          TOKEN: ${{ github.token }}
+        run: |
+          cd pictures
+          git init -q -b pictures
+          git add .
+          git -c user.name="github-actions[bot]" -c user.email="41898282+github-actions[bot]@users.noreply.github.com" commit -qm "Seed $GITHUB_RUN_ID"
+          git push -qf "https://x-access-token:$TOKEN@github.com/$GITHUB_REPOSITORY" pictures
