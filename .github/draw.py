@@ -1,47 +1,44 @@
-"""One world for the README, with five laws that fade into each other and the same stones lying everywhere.
+"""One plate with loose sand for the README. The ground shakes, the grains are thrown, and they stay where it is still.
 
-A line grows, its end looks for the shortest way through rough ground, the way ends in a light, the light bends a rope,
-the rope shakes the sand under it, and at its other end something moves about that can only be guessed at.
+A thread grows through the sand and its end looks for the shortest way through rough ground. A pulse runs down the thread
+and along the way and lights a lamp. The light rocks the sand, makes a stone hum until the ground around it rings, and tells
+the stones on the other side where they are. A network of neighbours finds its place from there and comes to rest.
 
     python .github/draw.py --seed 7 --out pictures
 """
 
 import argparse
 import math
+import multiprocessing
 import os
 from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
 
 import numpy as np
 from PIL import Image
+from scipy.fft import dctn, idctn
 from scipy.linalg import solve_banded
 from scipy.ndimage import distance_transform_edt, gaussian_filter, label, map_coordinates, shift, zoom
 from scipy.sparse import coo_matrix, diags
 from scipy.sparse.csgraph import dijkstra
 from scipy.sparse.linalg import eigsh
-from scipy.spatial import cKDTree
+from scipy.spatial import Delaunay, cKDTree
 
 GRAIN = 3
 SHAPE = H, W = 500, 423
 FRAMES, TICK = 190, 80
 Y, X = np.mgrid[0:H, 0:W] + 0.5
-LINE, WAY, LIGHT, SAND, GUESS = range(5)
+LINE, WAY, LIGHT, RING, BELIEF = range(5)
+GRAINS = 48000
+STEPS = 3
+DENSE = 1.6, 1.25, 0.85, 1.1, 1.15
 
 
-# printing
+# small tools
 
 def smooth_noise(rng, shape, size):
     n = gaussian_filter(rng.standard_normal(shape), size, mode="reflect")
     return (n - n.mean()) / n.std()
-
-
-def blue_noise(rng, shape):
-    """Thresholds that spread the grains evenly, so a flat tone has no clumps."""
-    n = rng.random(shape)
-    for _ in range(12):
-        n = n - gaussian_filter(n, 1.4, mode="wrap")
-        n = n.ravel().argsort().argsort().reshape(shape) / n.size
-    return n
 
 
 def ramp(v):
@@ -51,14 +48,6 @@ def ramp(v):
 
 def at(field, points):
     return map_coordinates(field, [points[:, 1] - 0.5, points[:, 0] - 0.5], order=1, mode="nearest")
-
-
-def curve(knots, rounds=4):
-    """A smooth line that starts at the first knot and ends at the last."""
-    p = np.asarray(knots, float)
-    for _ in range(rounds):
-        p = np.concatenate([p[:1], np.stack([0.75 * p[:-1] + 0.25 * p[1:], 0.25 * p[:-1] + 0.75 * p[1:]], 1).reshape(-1, 2), p[-1:]])
-    return respace(p, 1.0)
 
 
 def make_place(seed):
@@ -71,7 +60,7 @@ def make_place(seed):
     pull = np.array([-3.4 * (((wx - c[0]) / a) ** 2 + ((wy - c[1]) / b) ** 2) for c, (a, b) in zip(centres, sizes)])
     laws = np.exp(pull - pull.max(0))
     laws /= laws.sum(0)
-    p = {"laws": laws, "edge": paper_edge(rng), "grain": blue_noise(rng, SHAPE)}
+    p = {"laws": laws, "edge": paper_edge(rng)}
 
     def between(one, other, x, y):
         """The place closest to (x, y) where two laws are equally strong."""
@@ -80,11 +69,10 @@ def make_place(seed):
         return np.array([col + 0.5, row + 0.5])
 
     p["start"] = np.array([-4.0, rng.uniform(48, 84)])
-    p["source"], p["lamp"], door = between(LINE, WAY, *near(226, 108)), between(WAY, LIGHT, *near(236, 214, 9)), between(SAND, GUESS, *near(262, 392, 8))
-    p["rope"] = curve([(-4, rng.uniform(318, 340)), (rng.uniform(40, 70), rng.uniform(352, 372)), (rng.uniform(115, 140), rng.uniform(366, 384)), (door[0] - rng.uniform(50, 70), rng.uniform(376, 390)), door])
-    keys = np.concatenate([[p["source"], p["lamp"]], p["rope"]])
+    p["source"], p["lamp"] = between(LINE, WAY, *near(226, 108)), between(WAY, LIGHT, *near(236, 214, 9))
+    keys = np.array([p["source"], p["lamp"]])
     stones = []
-    for law, count, small, large in ((GUESS, 5, 4.6, 4.6), (LIGHT, 9, 3.5, 10), (WAY, 5, 4, 10), (SAND, 3, 4, 7)):
+    for law, count, small, large in ((BELIEF, 5, 4.6, 4.6), (LIGHT, 9, 3.5, 10), (WAY, 5, 4, 10), (RING, 3, 4, 7)):
         tries = 0
         while count and tries < 4000:
             tries += 1
@@ -105,13 +93,7 @@ def paper_edge(rng):
     return ramp((np.minimum(X, W - X) + n) / 36) * ramp((np.minimum(Y, H - Y) + n) / 28)
 
 
-def contours(field, levels):
-    """The cells where the field crosses one of the levels."""
-    slope = np.hypot(*np.gradient(field)) + 1e-3
-    return np.logical_or.reduce([np.abs(field - level) < 0.55 * slope for level in levels])
-
-
-def stroke(points, width=2):
+def stroke(points, width=1):
     """The cells a line runs through."""
     points = np.asarray(points, float)
     s = np.concatenate([[0], np.cumsum(np.hypot(*np.diff(points, axis=0).T))])
@@ -158,7 +140,7 @@ def line(seed, place):
     vigour = lambda q: sum(k * np.exp(-((q[:, 0] - c) / s) ** 2) for c, k, s in spots)
     centres = np.array([rng.uniform(45, 95), rng.uniform(100, 150), rng.uniform(150, 180)]) * b[0] / 226
     spots = [(c, rng.uniform(0.6, 1.0), rng.uniform(16, 32)) for c in centres]
-    reach, target = 10.0, 0.062 * (law > 0.5).sum() + rng.uniform(300, 700)
+    reach, target = 10.5, 0.052 * (law > 0.5).sum() + rng.uniform(300, 700)
     grown = [p.copy()]
     for step in range(2600):
         n = len(p)
@@ -229,9 +211,7 @@ def way(seed, place):
     shape = h, w = SHAPE
     law, quiet = place["laws"][WAY], place["quiet"]
     rough = 0.75 * smooth_noise(rng, shape, 2.2) + 0.75 * smooth_noise(rng, shape, 9)
-    ground = gaussian_filter(rough, 5)
-    ground = ground / ground.std() + 1.6 * np.exp(-np.maximum(quiet, 0) / 9)
-    slow = np.exp(rough + 2.5 * ramp((0.35 - law) / 0.3))
+    slow = np.exp(rough + 2.5 * ramp((0.35 - law) / 0.3) + 3 * ramp((place["laws"][LINE] - law) * 4 + 0.3))
     open_ground = (quiet > 1.5) & (law > 0.08) | (np.hypot(X - place["lamp"][0], Y - place["lamp"][1]) < 12) | (np.hypot(X - place["source"][0], Y - place["source"][1]) < 12)
     open_ground &= quiet > 1.5
     parts, _ = label(open_ground)
@@ -296,14 +276,16 @@ def way(seed, place):
     share = np.zeros(FRAMES)
     for i in range(FRAMES):
         share[i] = ramp((i - 58) / (FOUND - 58)) if i < gone else 1 - ramp((i - gone) / 13)
-    return out, route, share, ground
+    smooth = gaussian_filter(route, (3, 0), mode="nearest")
+    smooth[[0, -1]] = route[[0, -1]]
+    return out, smooth, share
 
 
 # 3. light from the end of the way
 
 def light(place):
-    """The wave equation in 2D. The stones are in the way, and the rope is bent by whatever gets past them."""
-    law, lamp_at, rope, pad = place["laws"][LIGHT], place["lamp"], place["rope"], 16
+    """The wave equation in 2D. The stones are in the way."""
+    law, lamp_at, pad = place["laws"][LIGHT], place["lamp"], 16
     metal = np.pad(place["quiet"] < 0, pad)
     y, x = np.mgrid[0:H + 2 * pad, 0:W + 2 * pad]
     rim = np.minimum.reduce([x, W + 2 * pad - 1 - x, y, H + 2 * pad - 1 - y])
@@ -312,11 +294,10 @@ def light(place):
     omega = 2 * math.pi * 0.5 / wavelength
     lamp = np.exp(-(((x - pad + 0.5 - lamp_at[0]) ** 2 + (y - pad + 0.5 - lamp_at[1]) ** 2) / 5.0))
     u, v, lap = np.zeros(x.shape), np.zeros(x.shape), np.zeros(x.shape)
-    fields, got = np.zeros((FRAMES, H, W), np.float32), np.zeros((FRAMES, len(rope)))
-    here = rope.astype(int).clip(0, (W - 1, H - 1)) + pad
+    fields = np.zeros((FRAMES, H, W), np.float32)
     for turn in range(2):
         for i in range(FRAMES):
-            since, heard = (i - LIT) % FRAMES, np.zeros(len(rope))
+            since = (i - LIT) % FRAMES
             gate = 0.5 * ramp(since / 10) * ramp((burst - since) / 10)
             for k in range(per_frame):
                 lap[1:-1, 1:-1] = u[:-2, 1:-1] + u[2:, 1:-1] + u[1:-1, :-2] + u[1:-1, 2:] - 4 * u[1:-1, 1:-1]
@@ -324,37 +305,29 @@ def light(place):
                 nxt[metal] = 0
                 nxt += gate * math.sin(omega * (i * per_frame + k)) * lamp
                 u, v = nxt, u
-                heard += u[here[:, 1], here[:, 0]] ** 2
-            fields[i], got[i] = u[pad:-pad, pad:-pad], heard
-    got = gaussian_filter(got, (2.5, 2.4), mode=("wrap", "nearest"))
-    bend, bends = np.zeros(len(rope)), np.zeros(got.shape)
-    for turn in range(3):
-        for i in range(FRAMES):
-            bend = 0.965 * bend + got[i]
-            bends[i] = bend
-    bends *= 20 / bends.max()
+            fields[i] = u[pad:-pad, pad:-pad]
     # Light gets weaker with distance. The print is turned up to match, or only the lamp would be visible.
     far = np.hypot(X - lamp_at[0], Y - lamp_at[1]).astype(int)
     peak = np.abs(fields).max(0)
     inside = law > 0.25
     level = np.array([np.quantile(peak[(far == r) & inside], 0.8) if ((far == r) & inside).any() else 0 for r in range(far.max() + 1)])
     level = np.maximum(gaussian_filter(level, 8), level[20:60].mean() * 0.06)[far]
-    tone = (np.clip(fields / level, 0, 1) ** 1.2 * 0.95).astype(np.float16)
-    loud = np.sqrt(gaussian_filter(fields**2, (3, 2, 2), mode=("wrap", "nearest", "nearest")))
-    return tone, bends, np.clip(loud / level, 0, 1).astype(np.float16)
+    return np.clip(fields / level, -1.2, 1.2).astype(np.float16)
 
 
-# 4. sand under the string
+# 4. the ground rings
 
-def under(rope):
-    """How far every place lies under the rope."""
-    order = np.argsort(rope[:, 0])
-    return Y - np.interp(X, rope[order, 0], rope[order, 1])
+SOUND, HELD, EVERY = 14.0, 46, FRAMES / 3
 
 
-def tones_of(rng, plate):
-    """Three ways this piece of ground can ring: eigenmodes of its own odd shape, held still by the stones."""
-    small = plate[::2, ::2]
+def ring(seed, place):
+    """A plate of an odd shape with holes where the stones are. One stone hums three tones, one after the other. Every
+    way the plate can swing is a damped oscillator that the stone pushes, so a tone takes time to build up and to fade."""
+    rng = np.random.default_rng([seed, 4])
+    law, stones = place["laws"][RING], place["stones"][-3:]
+    humming = stones[np.hypot(*(stones[:, :2] - place["lamp"]).T).argmin()]
+    begin = LIT + 9 + (np.hypot(*(humming[:2] - place["lamp"])) - humming[2]) / 2
+    small = ((law > 0.10) & (place["quiet"] > 1))[::2, ::2]
     parts, _ = label(small)
     small = parts == np.bincount(parts[small]).argmax()
     ids = np.full(small.shape, -1)
@@ -366,178 +339,313 @@ def tones_of(rng, plate):
     links = coo_matrix((np.ones(len(a)), (a, b)), (n, n)).tocsr()
     links = links + links.T
     laplace = (diags(np.asarray(links.sum(1)).ravel()) - links).tocsc()
-    out = []
-    for wavelength in rng.permutation([rng.uniform(23, 28), rng.uniform(30, 36), rng.uniform(38, 46)]):
-        _, modes = eigsh(laplace, k=4, sigma=(2 * math.pi / wavelength) ** 2, v0=rng.random(n))
-        mode = modes @ rng.normal(size=4)
-        full = np.zeros(small.shape)
-        full[small] = np.abs(mode) / np.quantile(np.abs(mode), 0.98)
-        full = full[tuple(distance_transform_edt(~small, return_distances=False, return_indices=True))]
-        out.append((np.clip(zoom(full, 2, order=1, grid_mode=True, mode="nearest")[:H, :W], 0, 1), int(round(2 * 240 / wavelength / 2))))
-    return out
+    far = np.hypot(X - humming[0], Y - humming[1])[::2, ::2][small] - humming[2]
+    touching = far < 5
+    fine = 8
+    late = np.round(np.clip(far, 0, None) / SOUND * fine).astype(int)
+    loud = np.zeros((FRAMES, n))
+    tones = rng.permutation([rng.uniform(28, 32), rng.uniform(35, 41), rng.uniform(45, 53)])
+    for k, wavelength in enumerate(tones):
+        pitch, modes = eigsh(laplace, k=12, sigma=(4 * math.pi / wavelength) ** 2, v0=rng.random(n))
+        order = np.argsort(pitch)
+        pitch, modes = pitch[order], modes[:, order]
+        pushed = modes[touching].mean(0)
+        # The tone is tuned until one way of swinging answers loudest. Its neighbours answer too, but out of step.
+        best = 2 + np.abs(pushed[2:-2]).argmax()
+        off = (pitch - pitch[best]) / np.median(np.diff(pitch)) * 4
+        fade = 0.24 + 1j * off
+        swing, now = np.zeros((FRAMES * fine, 12), complex), np.zeros(12, complex)
+        for step in range(FRAMES * fine):
+            hum = ramp(step / fine / 4) * ramp((HELD - step / fine) / 3)
+            now = now * np.exp(-fade / fine) + hum * pushed * (1 - np.exp(-fade / fine)) / fade
+            swing[step] = now
+        full = np.abs(modes @ (pushed / fade))
+        swing *= 1 / np.quantile(full, 0.97)
+        for i in range(FRAMES):
+            step = np.round(((i - begin - EVERY * k) % FRAMES) * fine).astype(int) - late
+            loud[i] += np.where(step >= 0, np.abs((swing[np.clip(step, 0, FRAMES * fine - 1)] * modes).sum(1)), 0) ** 2
+    out = np.zeros((FRAMES, *small.shape), np.float16)
+    out[:, small] = np.sqrt(loud)
+    beyond = distance_transform_edt(~small, return_distances=False, return_indices=True)
+    return out[:, beyond[0], beyond[1]], humming, begin
 
 
-def sand(seed, place, shake_of_light):
-    """Chladni figures. Every grain hops as far as the ground shakes under it, so they end up where it stands still."""
-    rng = np.random.default_rng([seed, 4])
-    law, quiet, rope = place["laws"][SAND], place["quiet"], place["rope"]
-    below = under(rope)
-    ground = (law > 0.12) & (below > 5) & (quiet > 2)
-    tones = tones_of(rng, ground)
-    light_law = place["laws"][LIGHT]
-    spots = np.argwhere(ground)
-    count = int(0.27 * len(spots))
-    pos = spots[rng.integers(len(spots), size=count)][:, ::-1] + rng.random((count, 2))
-    luck = rng.random(count)
-    inks = np.zeros((FRAMES, *SHAPE), bool)
-    strings = np.zeros((FRAMES, len(rope)))
-    along = np.linspace(0, 1, len(rope))
-    changes = [(LIT + 72 + k) % FRAMES for k in (0, 63, 126)]
-    for i in range(-FRAMES, FRAMES):
-        f = i % FRAMES
-        ages = [(f - c) % FRAMES for c in changes]
-        k = int(np.argmin(ages))
-        plate, bumps = tones[k]
-        ring = plate * law + 0.7 * shake_of_light[f] * light_law
-        slope_y, slope_x = np.gradient(gaussian_filter(plate**2, 1)) * law
-        for _ in range(3):
-            c, r = pos[:, 0].astype(int), pos[:, 1].astype(int)
-            new = pos + rng.standard_normal((count, 2)) * (0.05 + 2.5 * ring[r, c] ** 1.1)[:, None]
-            new[:, 0] -= 9 * slope_x[r, c]
-            new[:, 1] -= 9 * slope_y[r, c]
-            new = np.clip(new, 0, (W - 1e-3, H - 1e-3))
-            fine = ground[new[:, 1].astype(int), new[:, 0].astype(int)]
-            pos[fine] = new[fine]
-        if i >= 0:
-            c, r = pos[:, 0].astype(int), pos[:, 1].astype(int)
-            seen = luck < law[r, c] * 1.15
-            inks[f, r[seen], c[seen]] = True
-            loud = 5.5 * math.exp(-min(ages) / 16) + 0.8
-            strings[f] = loud * np.sin(np.pi * bumps * along) * math.cos(1.9 * f)
-    return inks, strings
+# 5. a network that finds out where it is
 
-
-# 5. where is it, if every landmark sounds the same
-
-def guess(seed, place):
-    """A Bayes filter on a grid. It hears how far away a stone is but not which one, so it has to keep every
-    explanation alive until the movement rules them out."""
+def believe(seed, place):
+    """Gaussian belief propagation. Every node has only a vague idea of where it is and knows roughly how far its
+    neighbours are. The light tells the stones their place, and the certainty is passed on from node to node."""
     rng = np.random.default_rng([seed, 5])
-    law, quiet, marks = place["laws"][GUESS], place["quiet"], place["marks"]
-    travel, home = 168, 186
-    rope = place["rope"]
-    ahead = (rope[-1] - rope[-12]) / np.hypot(*(rope[-1] - rope[-12]))
-    inner = np.argwhere((gaussian_filter(law, 4) > 0.6) & (quiet > 7) & (place["edge"] > 0.9))[:, ::-1] + 0.5
-    best = None
-    for _ in range(400):
-        knots = [rope[-1], rope[-1] + 26 * ahead]
-        for _ in range(6):
-            some = inner[rng.integers(len(inner), size=12)]
-            step = np.hypot(*(some - knots[-1]).T)
-            some = some[np.argmin(np.abs(step - 75))]
-            knots.append(some)
-        path = curve(knots)
-        turns = np.abs(np.diff(np.unwrap(np.arctan2(*np.diff(path[::6], axis=0).T)))).max()
-        room = min(at(quiet, path).min(), 7) + 6 * min(at(law, path[20:]).min(), 0.6) - 3 * max(0, turns - 0.5)
-        if best is None or room > best[0]:
-            best = room, path
-    path = best[1]
-    t = np.linspace(0, 1, travel)
-    way = path[np.rint((0.35 * ramp(t) + 0.65 * t) * (len(path) - 1)).astype(int)]
-    x, y, calm = X, Y, quiet
-    away = [np.hypot(x - m[0], y - m[1]) for m in marks]
-    heard = min(range(5), key=lambda k: abs(np.hypot(*(way - marks[k][:2]).T).mean() - 80))
-    room = (quiet > 1.5) * ramp((law - 0.05) / 0.4)
-    flat = room / room.sum()
-    trust = flat.copy()
-    tone = np.zeros((FRAMES, *SHAPE), np.float16)
-    fars, trails = np.zeros(FRAMES), []
-    for i in range(FRAMES):
-        if i < travel:
-            step = way[i] - way[max(0, i - 1)]
-            trust = gaussian_filter(shift(trust, (step[1], step[0]), order=1, cval=0), 0.9)
-            far = np.hypot(*(way[i] - marks[heard][:2])) + rng.normal(0, 0.8)
-            rings = np.maximum.reduce([np.exp(-0.5 * ((d - far) / 4.5) ** 2) for d in away])
-            trust = trust * (rings + 0.004) ** min(0.24, max(0, 0.012 * (i - 8)))
-            fars[i] = far
-            trails.append(way[: i + 1])
-        else:
-            trust = gaussian_filter(trust, 3 + 1.6 * (i - travel))
-            blend = ramp((i - travel) / (FRAMES - 4 - travel))
-            trust = trust / trust.sum() * (1 - blend) + flat * blend
-            fars[i] = -1
-            left = 1 - ramp((i - travel) / (home - travel))
-            trails.append(way[: max(2, int(left * travel))])
-        trust = np.maximum(trust * room, 1e-10)
-        trust /= trust.sum()
-        tone[i] = np.clip(1 - np.exp(-0.13 * room.sum() * trust) - 0.01, 0, 1)
-    return tone, trails, fars
+    law, quiet, lamp, marks = place["laws"][BELIEF], place["quiet"], place["lamp"], place["marks"]
+    room = np.argwhere((law > 0.5) & (quiet > 10) & (place["edge"] > 0.85))[:, ::-1] + 0.5
+    spots = [np.array(m[:2]) for m in marks]
+    for spot in room[rng.permutation(len(room))[:3000]]:
+        if len(spots) < 21 and min(np.hypot(*(spot - s)) for s in spots) > 27:
+            spots.append(spot)
+    spots, stones, vague = np.array(spots), len(marks), 90.0
+    n = len(spots)
+    told = [int(LIT + 8 + np.hypot(*(m[:2] - lamp)) / 2) for m in marks]
+    pairs = np.array(sorted({tuple(sorted(pair)) for t in Delaunay(spots).simplices.tolist() for pair in ((t[0], t[1]), (t[1], t[2]), (t[0], t[2]))}))
+    gaps = spots[pairs[:, 1]] - spots[pairs[:, 0]]
+    far = np.hypot(*gaps.T)
+    for k, (i, j) in enumerate(pairs):
+        between = spots[i] + gaps[k] * np.linspace(0, 1, 40)[:, None]
+        if min(np.hypot(*(between - spots[m]).T).min() - marks[m][2] for m in range(stones) if m not in (i, j)) < 5:
+            far[k] += 500
+    kept = far < 60
+    ties = []
+    for (i, j), gap in zip(pairs[kept].tolist(), gaps[kept]):
+        turn = np.array([gap, (-gap[1], gap[0])]).T / np.hypot(*gap)
+        noise = turn @ np.diag([1.2**2, 2.6**2]) @ turn.T
+        seen = gap + turn @ rng.normal(0, (0.5, 0.9))
+        ties += [(i, j, seen, noise), (j, i, -seen, noise)]
+    idea = spots + rng.normal(0, 9, (n, 2))
+    sure, says = np.zeros((len(ties), 2, 2)), np.zeros((len(ties), 2))
+    back = [next(k for k, u in enumerate(ties) if u[0] == t[1] and u[1] == t[0]) for t in ties]
+    into = [[k for k, t in enumerate(ties) if t[1] == i] for i in range(n)]
+    middles, spreads = np.zeros((FRAMES, n, 2)), np.zeros((FRAMES, n, 2, 2))
+    for f in range(-FRAMES, FRAMES):
+        own = np.repeat(np.eye(2)[None] / vague**2, n, 0)
+        for k in range(stones):
+            if (f - told[k]) % FRAMES < 110:
+                own[k], idea[k] = np.eye(2), spots[k]
+        # Later the neighbours hear each other less and less, and everybody gets lost again.
+        quieter = 1 + 900 * ramp(((f - min(told)) % FRAMES - 118) / 34) ** 3
+        total = own + np.array([sure[k].sum(0) for k in into])
+        lean = np.einsum("nij,nj->ni", own, idea) + np.array([says[k].sum(0) for k in into])
+        new_sure, new_says = np.empty_like(sure), np.empty_like(says)
+        for k, (i, j, seen, noise) in enumerate(ties):
+            spread = np.linalg.inv(total[i] - sure[back[k]])
+            new_sure[k] = np.linalg.inv(spread + noise * quieter)
+            new_says[k] = new_sure[k] @ (spread @ (lean[i] - says[back[k]]) + seen)
+        sure, says = sure + 0.16 * (new_sure - sure), says + 0.16 * (new_says - says)
+        if f >= 0:
+            spreads[f] = np.linalg.inv(total)
+            middles[f] = np.einsum("nij,nj->ni", spreads[f], lean)
+    size = np.sqrt(np.trace(spreads, axis1=2, axis2=3) / 2)
+    known = ramp(np.log(16 / size) / math.log(16 / 3))
+    out, sparks = np.zeros((FRAMES, *SHAPE), bool), np.zeros((FRAMES, *SHAPE), bool)
+    for f in range(FRAMES):
+        for i in range(stones, n):
+            if known[f, i] > 0.1:
+                out[f] |= np.hypot(X - middles[f, i, 0], Y - middles[f, i, 1]) < 3.2 * known[f, i]
+        for i, j, _, _ in ties:
+            reach, before = known[f, i], known[f - 2, i]
+            if reach > 0.04:
+                a = spots[i] if i < stones else middles[f, i]
+                b = spots[j] if j < stones else middles[f, j]
+                out[f] |= stroke([a, a + (b - a) * reach / 2])
+                if reach - before > 0.015:
+                    sparks[f] |= stroke([a + (b - a) * max(0, reach / 2 - 0.2), a + (b - a) * reach / 2], 3)
+    return out, sparks, 1 - known[:, stones:].mean(1)
 
 
-# all of it on one page
+# the sand
 
 INK = {"light": (31, 35, 40), "dark": (241, 239, 233)}
-GOLD = {"light": (255, 200, 0), "dark": (255, 214, 10)}
-ALPHA = [0, 24, 44, 64, 255]
+AIR = {"light": (132, 138, 146), "dark": (134, 136, 138)}
+GOLD = {"light": (245, 185, 0), "dark": (255, 214, 10)}
 WORLD = {}
 
 
-def page(i):
-    """One frame as palette numbers: 0 nothing, 1 to 3 faint lines, 4 ink, 5 yellow."""
+def pulse(i):
+    """The one yellow thing. It runs down the line, along the way, out with the light and into the stones."""
+    w, tail = WORLD, 34
+    glow, path = np.zeros(SHAPE), None
+    if 22 <= i < 60:
+        path, head = w["line"][i], (i - 22) / 36
+    elif 60 <= i < LIT + 6:
+        path, head = w["route"], w["share"][i]
+    if path is not None:
+        run = part(path, min(1, head))
+        run = run[max(0, len(run) - tail):] if i < LIT else run[len(run) - max(2, tail - 6 * (i - LIT)):]
+        glow = np.exp(-((distance_transform_edt(~stroke(run)) / 1.6) ** 2))
+    since, heard = (i - LIT) % FRAMES, (i - w["begin"]) % FRAMES
+    if 6 <= since < w["begin"] - LIT + 3:
+        far = np.hypot(X - w["lamp"][0], Y - w["lamp"][1])
+        glow = np.maximum(glow, np.exp(-(((far - 2 * since + 18) / 6.5) ** 4)) * ramp((w["laws"][LIGHT] + w["laws"][RING]) * 3))
+    if heard < 18:
+        far = np.hypot(X - w["humming"][0], Y - w["humming"][1]) - w["humming"][2]
+        glow = np.maximum(glow, np.exp(-(((far - SOUND * heard) / 7) ** 4)) * ramp(w["laws"][RING] * 3))
+    return np.maximum(glow, w["sparks"][i])
+
+
+def calm():
+    """How the sand lies before anything has happened."""
+    quiet = WORLD["quiet"]
+    want = (1 + 0.4 * np.tanh(WORLD["hills"] / 1.9)) * np.tensordot(DENSE, WORLD["laws"], 1) * ramp((quiet - 1) / 5) + 6 * np.exp(-((quiet - 1.6) ** 2))
+    want = gaussian_filter(np.where(quiet < 0.6, 0, want) * WORLD["edge"], 0.7)
+    return want * GRAINS / want.sum()
+
+
+def shake(i):
+    """How hard the ground is driven in two ways, by things that hold it still and by sound, and which share of each
+    arrives at every place. Where nothing arrives, the ground is still."""
     w = WORLD
-    laws, edge, grain, quiet, rope = w["laws"], w["edge"], w["grain"], w["quiet"], w["rope"]
-    line_now, trail = w["line"][i], w["trails"][i]
-    gold = stroke(line_now)
-    if w["share"][i] > 0.01:
-        gold |= stroke(part(w["route"], w["share"][i]))
-    if w["share"][i] > 0.98 and i >= LIT:
-        gold |= np.hypot(X - w["lamp"][0], Y - w["lamp"][1]) < 3.2
-    along = np.gradient(gaussian_filter(rope, (6, 0), mode="nearest"), axis=0)
-    away = np.column_stack([-along[:, 1], along[:, 0]]) / np.hypot(*along.T)[:, None]
-    held = ramp(np.linspace(0, 1, len(rope)) * 9) * ramp(np.linspace(1, 0, len(rope)) * 5)
-    gold |= stroke(np.concatenate([rope + away * ((w["bends"][i] + w["strings"][i]) * held)[:, None], trail]))
-    if len(trail) > 2:
-        gold |= np.hypot(X - trail[-1][0], Y - trail[-1][1]) < 3
-    gold &= grain < edge * 1.6 + 0.02
+    far = distance_transform_edt(~(stroke(w["line"][i]) | (w["way"][i] > 0.4) | w["belief"][i])) + 7 * (1 - w["edge"])
+    near = np.exp(-((far / 17) ** 4))
+    grows, shrinks = ramp(i / 5) * ramp((122 - i) / 6), ramp((i - 116) / 6) * ramp((185 - i) / 5)
+    tree, falls = ramp((i - 4) / 6) * ramp((150 - i) / 8), ramp((i - 142) / 8) * ramp((187 - i) / 6)
+    inside = lambda law: ramp((w["laws"][law] - 0.06) * 1.7) ** 2
+    held = (3.0 * grows * near + 1.8 * shrinks) ** 2 * inside(LINE) + (3.6 * tree * near + 2 * falls) ** 2 * inside(WAY)
+    held += 5.8 * np.maximum(near, ramp(1.5 * w["lost"][i])) * inside(BELIEF)
+    still = 1 - (1 - 0.2 * ramp((i - 116) / 8) * w["laws"][LINE]) * np.exp(-((np.maximum(far - 0.7, 0) / 5) ** 2))
+    swing = zoom(w["ring"][i].astype(np.float32), 2, order=1, grid_mode=True, mode="nearest")[:H, :W]
+    free = ramp((w["quiet"] - 2) / 2)
+    fields = held * free, still, 16 * inside(RING) * free, swing**2 * np.minimum(1, still * 3)
+    return [f.astype(np.float16) for f in fields], pulse(i).astype(np.float16)
 
-    tone = np.maximum(w["way"][i] * ramp(laws[WAY] * 1.7), np.maximum(w["light"][i] * ramp(laws[LIGHT] * 2.6), w["guess"][i])) * edge
-    ink = ((tone - 0.012 > grain) | (w["sand"][i] & (grain < edge * 1.3))) & (quiet > 1.5)
-    ink |= (np.abs(quiet + 0.6) < 0.75) | np.logical_or.reduce([np.hypot(X - a, Y - b) < 1.5 for a, b, _ in w["stones"]])
 
-    apart = gaussian_filter(distance_transform_edt(~stroke(line_now)), 1.6)
-    both = laws[LINE] + laws[WAY] + 1e-9
-    hills = (laws[LINE] * (apart / 17 + 0.25 * w["ground"]) + laws[WAY] * (1.1 * w["ground"] + 1.5)) / both
-    near = ramp(both * 1.4 - 0.2) * edge * ramp((quiet - 2) / 4)
-    faint = contours(hills, np.arange(-3, 12) + 0.72) * near * (0.75 + (np.exp(-apart / 95) * ramp((apart - 7) / 4) - 0.75) * ramp((laws[LINE] / both - 0.3) / 0.4))
-    if w["fars"][i] > 0:
-        rings = np.minimum.reduce([np.abs(np.hypot(X - a, Y - b) - w["fars"][i]) for a, b, _ in w["marks"]])
-        faint = np.maximum(faint, (rings < 0.55) * 0.8 * ramp(laws[GUESS] * 1.5) * edge * ramp((quiet - 2) / 4))
-    out = np.where(gold, 5, np.where(ink, 4, np.rint(faint * 3))).astype(np.uint8)
-    if w["flip"]:
-        out = out[:, ::-1]
-    return np.kron(out, np.ones((GRAIN, GRAIN), np.uint8))
+def push(grains, want):
+    """Moves the grains by the shortest flow that gives every place what it wants."""
+    x, y = grains[:, 0] - 0.5, grains[:, 1] - 0.5
+    c, r = np.floor(x).astype(int), np.floor(y).astype(int)
+    have = np.zeros(H * W)
+    for dy, wy in ((0, r + 1 - y), (1, y - r)):
+        for dx, wx in ((0, c + 1 - x), (1, x - c)):
+            have += np.bincount(np.clip(r + dy, 0, H - 1) * W + np.clip(c + dx, 0, W - 1), wx * wy, H * W)
+    have = gaussian_filter(have.reshape(SHAPE), 0.9)
+    bumps = 2 * np.cos(np.pi * np.arange(H) / H)[:, None] + 2 * np.cos(np.pi * np.arange(W) / W) - 4
+    bumps[0, 0] = -np.inf
+    down, right = np.gradient(idctn(dctn(have - want, norm="ortho") / bumps, norm="ortho"))
+    thick = np.maximum(np.maximum(have, want), 0.05)
+    move = 0.8 * np.column_stack([at(right / thick, grains), at(down / thick, grains)])
+    size = np.hypot(*move.T)
+    move *= (np.minimum(1, 2.6 / (size + 1e-9)) * (size > 0.05))[:, None]
+    return np.clip(grains + move, 0.5, (W - 0.5, H - 0.5))
+
+
+def pair(some, others):
+    """A partner nearby for everyone. Whoever is closest gets the place, the rest keep asking."""
+    partner, alone, free = np.full(len(some), -1), np.arange(len(some)), np.arange(len(others))
+    while len(alone):
+        gap, choice = cKDTree(others[free]).query(some[alone])
+        order = np.argsort(gap)
+        taken, first = np.unique(choice[order], return_index=True)
+        partner[alone[order[first]]] = free[taken]
+        alone, free = np.delete(alone, order[first]), np.delete(free, taken)
+    return partner
+
+
+def crowd(grains):
+    c, r = grains.astype(int).T
+    return gaussian_filter(np.bincount(r * W + c, minlength=H * W).reshape(SHAPE).astype(np.float32), 1.0)
+
+
+def pour(seed, shakes):
+    """Every grain for itself. Where the ground throws it, it flies in some direction, a bit more often away from the
+    louder side, lands and is thrown again. It only stays where the ground is still. Nothing tells it where to go."""
+    rng = np.random.default_rng([seed, 7])
+    want = calm()
+    cells = rng.choice(H * W, GRAINS, p=want.ravel() / want.sum(), replace=False)
+    grains = np.column_stack([cells % W, cells // W]) + rng.random((GRAINS, 2))
+    for _ in range(40):
+        grains = push(grains, want)
+    inside = lambda g: np.clip(g, 0.5, (W - 0.5, H - 0.5))
+    speed, flight, ways, paths = np.zeros((GRAINS, 2)), np.zeros(GRAINS, int), [], []
+    out_y, out_x = np.gradient(WORLD["quiet"])
+    room = gaussian_filter(want, 3)
+    room = np.minimum(room, 0.5 * np.median(room)) + 1e-5
+    # Heavy grains need a stronger push than light ones, so nothing ends in a sharp edge.
+    weight = np.exp(rng.normal(math.log(0.3), 0.9, GRAINS)).clip(0.1, 2.5)
+    ropes = [cKDTree(respace(p, 0.5)) for p in WORLD["line"]]
+    for i in range(-FRAMES, FRAMES + 1):
+        held, still, hum, swing = (f.astype(np.float32) for f in shakes[i % FRAMES])
+        slope_y, slope_x = (held * a + hum * b for a, b in zip(*(np.gradient(gaussian_filter(f, 0.5)) for f in (still, swing))))
+        many = crowd(grains)
+        heap_y, heap_x = np.gradient(many)
+        before = grains.copy()
+        # The line is a thread that takes the sand it touches along, and the sand slides along the thread to where there
+        # is less of it. On its way back the thread loses some.
+        close = np.flatnonzero(WORLD["laws"][LINE][tuple(grains.astype(int).T[::-1])] > 0.2)
+        old, new = ropes[(i - 1) % FRAMES], ropes[i % FRAMES]
+        touched = close[(old.query(grains[close], distance_upper_bound=1.9)[0] < 1.9) & (rng.random(len(close)) < (1 if i % FRAMES < 118 else 0.7))]
+        if i % FRAMES and len(touched):
+            gap, k = new.query(grains[touched])
+            grains[touched] += ((new.data[k] - grains[touched]) * np.clip((gap - 0.9) / (gap + 1e-9), 0, 1)[:, None]) * (gap < 9)[:, None]
+            along = gaussian_filter(np.bincount(k, minlength=new.n).astype(float), 10) + 0.02
+            slide = np.clip(-70 * np.gradient(along) / along, -9, 9)[k]
+            grains[touched] += new.data[np.clip(np.round(k + slide), 0, new.n - 1).astype(int)] - new.data[k]
+        for _ in range(STEPS):
+            grains[flight > 0] += speed[flight > 0]
+            grains = inside(grains)
+            flight -= 1
+            c, r = grains.astype(int).T
+            power = held[r, c] * still[r, c] + hum[r, c] * swing[r, c]
+            up = np.flatnonzero((flight <= 0) & ((power > weight) | (many[r, c] > 1.3)))
+            c, r, power = c[up], r[up], power[up]
+            hop = 0.42 * np.minimum(power, 10) + 1e-3
+            lean = 1.6 * np.array([slope_x[r, c], slope_y[r, c]])
+            tight = 1.8 * np.minimum(1, power + (many[r, c] - 0.9).clip(0, 1)) * np.array([heap_x[r, c], heap_y[r, c]])
+            spin = rng.standard_normal((len(up), 2))
+            go = hop[:, None] * spin - np.clip(lean + tight, -3, 3).T
+            # Between two regions as many grains fly over as come back, so no wall of sand builds up there.
+            c2, r2 = inside(grains[up] + go).astype(int).T
+            other = 0.42 * np.minimum(held[r2, c2] * still[r, c] + hum[r2, c2] * swing[r, c], 10) + 1e-3
+            fair = 2 * np.log(hop / other) - 0.5 * (spin**2).sum(1) * ((hop / other) ** 2 - 1) + np.log(room[r2, c2] / room[r, c])
+            ok = (np.log(rng.random(len(up))) < fair) | (many[r, c] > 1.3)
+            up, go, power = up[ok], go[ok], power[ok]
+            go *= np.minimum(1, 9 / (np.hypot(*go.T) + 1e-9))[:, None]
+            flight[up] = time = 1 + (power > 2.5) + (power > 6)
+            speed[up] = go / time[:, None]
+            c, r = grains.astype(int).T
+            deep = np.flatnonzero(WORLD["quiet"][r, c] < 1)
+            c, r = c[deep], r[deep]
+            grains[deep] += (1.6 - WORLD["quiet"][r, c])[:, None] * np.column_stack([out_x[r, c], out_y[r, c]])
+            grains = inside(grains)
+        if i >= 0:
+            ways.append(grains.copy())
+            paths.append(np.hypot(*(grains - before).T))
+    # Every grain ends where one of them began. It makes up the difference on its own last jumps, never while it lies still.
+    start, end = ways[0], ways.pop()
+    home_of = pair(end, start)
+    back = start[home_of] - end
+    share = np.cumsum(np.array(paths)[1:] * np.exp(np.arange(FRAMES) / 6)[:, None], 0)
+    share = np.vstack([np.zeros(GRAINS), share / np.maximum(share[-1], 1e-9)])
+    # The few that would have to cross half the picture trade places in the middle of a jump instead.
+    distant = np.hypot(*back.T) > 10
+    share[:, distant] = share[:, distant] > rng.uniform(0.02, 0.98, distant.sum())
+    WORLD["thrown"] = np.array(paths[1:]) > 1.2
+    ways = [np.clip(g + s[:, None] * back, 0.5, (W - 0.5, H - 0.5)) for g, s in zip(ways, share)]
+    # Light only rocks the sand to and fro. The rings are the places where it is pressed together.
+    shown = []
+    for g, wave in zip(ways, WORLD["light"]):
+        rock = 3.2 * wave.astype(np.float32) * ramp(WORLD["laws"][LIGHT] * 2) * ramp((WORLD["quiet"] - 1.5) / 3)
+        down, right = np.gradient(rock)
+        shown.append(np.clip(g - np.column_stack([at(right, g), at(down, g)]), 0.5, (W - 0.5, H - 0.5)))
+    return shown
+
+
+def page(i):
+    """One frame on the grid of grains: 0 nothing, 1 a grain in the air, 2 a grain on the ground, 3 a yellow one."""
+    grains, out = WORLD["grains"][i], np.zeros(SHAPE, np.uint8)
+    col, row = grains.astype(int).T
+    lit = at(WORLD["glow"][i].astype(np.float32), grains) > 0.5
+    out[row, col] = 1
+    rest = ~WORLD["thrown"][i]
+    out[row[rest], col[rest]] = 2
+    out[row[lit], col[lit]] = 3
+    return out[:, ::-1] if WORLD["flip"] else out
+
+
+def painted(page, theme):
+    colours = np.array([(0, 0, 0, 0), (*AIR[theme], 255), (*INK[theme], 255), (*GOLD[theme], 255)], np.uint8)
+    return Image.fromarray(colours[np.kron(page, np.ones((GRAIN, GRAIN), np.uint8))])
 
 
 def save(theme, out):
-    ink, gold = INK[theme], GOLD[theme]
-    alpha = ALPHA
-    colours = np.array([(*(ink if a else (0, 0, 0)), a) for a in alpha] + [(*gold, 255)], np.uint8)
-    images = [Image.fromarray(colours[p]) for p in WORLD["pages"]]
-    file = out / f"world-{theme}.webp"
-    images[0].save(file, save_all=True, append_images=images[1:], duration=TICK, loop=0, lossless=True, quality=40, method=1, background=(0, 0, 0, 0))
+    images, file = (painted(p, theme) for p in WORLD["pages"]), out / f"world-{theme}.webp"
+    next(images).save(file, save_all=True, append_images=images, duration=TICK, loop=0, lossless=True, quality=40, method=1, background=(0, 0, 0, 0))
     return f"{file.name} {file.stat().st_size / 1e6:.2f} MB"
 
 
 def build(seed):
     place = make_place(seed)
-    world = dict(place)
-    with ProcessPoolExecutor(4) as pool:
-        jobs = pool.submit(line, seed, place), pool.submit(way, seed, place), pool.submit(light, place), pool.submit(guess, seed, place)
-        world["light"], world["bends"], shake = jobs[2].result()
-        world["sand"], world["strings"] = sand(seed, place, shake)
-        world["line"] = jobs[0].result()
-        world["way"], world["route"], world["share"], world["ground"] = jobs[1].result()
-        world["guess"], world["trails"], world["fars"] = jobs[3].result()
+    rng = np.random.default_rng([seed, 6])
+    world = dict(place, hills=1.9 * smooth_noise(rng, SHAPE, 34) + 0.3 * smooth_noise(rng, SHAPE, 12))
+    with ProcessPoolExecutor(5) as pool:
+        jobs = pool.submit(line, seed, place), pool.submit(way, seed, place), pool.submit(light, place), pool.submit(ring, seed, place), pool.submit(believe, seed, place)
+        world["line"], (world["way"], world["route"], world["share"]), world["light"], (world["ring"], world["humming"], world["begin"]), (world["belief"], world["sparks"], world["lost"]) = (job.result() for job in jobs)
     return world
 
 
@@ -549,19 +657,23 @@ if __name__ == "__main__":
     args = args.parse_args()
     args.out.mkdir(parents=True, exist_ok=True)
     WORLD.update(build(args.seed))
+    fork = multiprocessing.get_context("fork")
+    crew = min(6, os.cpu_count())
+    with fork.Pool(crew) as pool:
+        shakes, WORLD["glow"] = zip(*pool.map(shake, range(FRAMES), 4))
+    for key in ("way", "ring", "belief", "sparks", "lost"):
+        del WORLD[key]
+    WORLD["grains"] = pour(args.seed, shakes)
     if args.frames:
         for i in args.frames:
             p = page(i)
             for theme, ground in (("light", (255, 255, 255)), ("dark", (13, 17, 23))):
-                a = np.array(ALPHA + [255])[p][..., None] / 255
-                rgb = np.where((p == 5)[..., None], GOLD[theme], INK[theme])
-                Image.fromarray((rgb * a + np.array(ground) * (1 - a)).astype(np.uint8)).save(args.out / f"{theme}-{i:03}.png")
+                back = Image.new("RGBA", (W * GRAIN, H * GRAIN), ground)
+                back.alpha_composite(painted(p, theme))
+                back.convert("RGB").save(args.out / f"{theme}-{i:03}.png")
     else:
-        import multiprocessing
-        fork = multiprocessing.get_context("fork")
-        with fork.Pool(min(6, os.cpu_count())) as pool:
+        with fork.Pool(crew) as pool:
             WORLD["pages"] = pool.map(page, range(FRAMES), 4)
-        for key in ("way", "light", "guess", "sand"):
-            del WORLD[key]
+        del WORLD["grains"], WORLD["glow"]
         with fork.Pool(2) as pool:
             print(*pool.starmap(save, [("light", args.out), ("dark", args.out)]), sep="\n")

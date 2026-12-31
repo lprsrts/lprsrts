@@ -3,7 +3,7 @@ Hi, welcome! I study electrical engineering B.Sc. at KIT in Karlsruhe and work o
 <a href="https://www.alpersaritas.com">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/lprsrts/lprsrts/pictures/world-dark.webp">
-    <img src="https://raw.githubusercontent.com/lprsrts/lprsrts/pictures/world-light.webp" width="100%" alt="A yellow line folds up and unfolds. From its end a tree of paths grows around round stones, and the shortest path ends in a light. Its waves bend a rope that shakes the sand below, and at the other end of the rope a small cloud tries to work out where it is.">
+    <img src="https://raw.githubusercontent.com/lprsrts/lprsrts/pictures/world-light.webp" width="100%" alt="Loose sand on a shaking plate. A thread drags it into folds, it settles into a tree, a light rocks it in rings, a humming stone throws it onto the still lines of the ringing ground, and it comes to rest as a network. A small yellow pulse runs through all of it.">
   </picture>
 </a>
 
