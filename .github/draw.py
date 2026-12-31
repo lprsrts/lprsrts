@@ -24,7 +24,7 @@ from scipy.sparse.csgraph import dijkstra
 from scipy.sparse.linalg import eigsh
 from scipy.spatial import Delaunay, cKDTree
 
-GRAIN = 3
+GRAIN = 2
 SHAPE = H, W = 500, 423
 FRAMES, TICK = 190, 80
 Y, X = np.mgrid[0:H, 0:W] + 0.5
@@ -635,7 +635,7 @@ def painted(page, theme):
 
 def save(theme, out):
     images, file = (painted(p, theme) for p in WORLD["pages"]), out / f"world-{theme}.webp"
-    next(images).save(file, save_all=True, append_images=images, duration=TICK, loop=0, lossless=True, quality=40, method=1, background=(0, 0, 0, 0))
+    next(images).save(file, save_all=True, append_images=images, duration=TICK, loop=0, lossless=True, quality=75, method=4, background=(0, 0, 0, 0))
     return f"{file.name} {file.stat().st_size / 1e6:.2f} MB"
 
 
